@@ -243,7 +243,7 @@ let pinFails=0,pinLockUntil=0;
 function login(){let r=lr.value,now=Date.now();if(now<pinLockUntil){alert("Terlalu banyak percobaan. Coba lagi dalam "+Math.ceil((pinLockUntil-now)/1000)+" detik.");return}
  let tid=r==="teacher"?lgTeacher.value:"",tch=db.staff.find(t=>t.id===tid);if(r==="teacher"&&!tch){alert("Pilih nama guru. Jika daftar kosong, minta admin menambahkan data guru.");return}let need=(r==="teacher"&&(db.settings.staffPins||{})[tid])||pinsOf()[r];if(lp.value!==need){pinFails++;lp.value="";if(pinFails>=5){pinFails=0;pinLockUntil=Date.now()+30000;alert("PIN salah 5 kali. Login dikunci selama 30 detik.")}else alert("PIN tidak sesuai");return}pinFails=0;session={role:r,name:r==="teacher"?tch.name:{admin:"Operator Sekolah",principal:db.settings.head,parent:"Orang Tua/Wali"}[r],staffId:r==="teacher"?tch.id:""};loggedIn=true;lp.value="";who.textContent=session.name;role.textContent=r==="teacher"?teacherLabel():{admin:"Administrator",principal:"Kepala Sekolah",parent:"Orang Tua"}[r];document.body.classList.remove("locked");try{bootstrap.Modal.getOrCreateInstance(lm).hide()}catch(e){}applyRole();go(r==="parent"?"parents":"dashboard");renderReport();window.scrollTo(0,0)}
 
-async function logout(skipConfirm){if(!skipConfirm&&!confirm("Keluar dari aplikasi?"))return;
+async function logout(skipConfirm){if(!skipConfirm&&!confirm("Keluar dari aplikasi?"))return;try{await Promise.race([flushQuiet(),new Promise(r=>setTimeout(r,6000))])}catch(e){}
  document.body.classList.add("locked");
  try{if(!kiosk.classList.contains("d-none"))await closeKiosk()}catch(e){}
  try{await stopScan()}catch(e){}
@@ -403,11 +403,31 @@ async function pullAttQuiet(){if(!db.settings.gas||!navigator.onLine)return;
  let r=await jsonp("pull"),add=0,have=new Set(db.students.map(s=>s.nis));
  ((r&&r.data&&r.data.attendance)||[]).forEach(raw=>{let a=normAtt(raw);if(a.nis&&a.date&&have.has(a.nis)&&!db.attendance.some(x=>x.nis===a.nis&&x.date===a.date)){db.attendance.push(a);add++}});
  if(add){save();renderAttendance();dashboard();renderReport();feed(true,add+" absensi baru dari perangkat lain","Sinkron")}autoInfo.textContent="Aktif. Terakhir diperiksa "+new Date().toLocaleTimeString("id-ID")}catch(e){autoInfo.textContent="Sinkron gagal: "+(e.message||e)}}
+let _cloudSig="",_pulling=false;
+async function flushQuiet(){try{if(db.settings.gas&&navigator.onLine&&db.sync.queue.length)await syncNow(true)}catch(e){}}
+// Ambil data terbaru dari Google Sheets tanpa konfirmasi. Tidak pernah menimpa perubahan lokal yang belum terkirim.
+async function pullFull(quiet){if(_pulling||!db.settings.gas||!navigator.onLine)return false;
+ if(!kiosk.classList.contains("d-none")){pullAttQuiet();return false}
+ _pulling=true;
+ try{if(db.sync.queue.length){await syncNow(true);if(db.sync.queue.length)return false}
+  let r=await jsonp("pull");if(!r||!r.ok||!r.data||!Array.isArray(r.data.students))return false;
+  let d=r.data;if(!d.students.length&&db.students.length)return false;
+  if(db.settings.autoSync)autoInfo.textContent="Aktif. Terakhir diperiksa "+new Date().toLocaleTimeString("id-ID");
+  let sig=JSON.stringify([d.students,d.staff,d.attendance,d.exams,d.scores,d.letters,d.reports,d.assignments,d.assign,d.settings]);
+  if(sig===_cloudSig||db.sync.queue.length)return false;
+  let keep={gas:db.settings.gas,gasToken:db.settings.gasToken,pins:db.settings.pins,staffPins:db.settings.staffPins,cardKey:db.settings.cardKey,portalToken:db.settings.portalToken,portalAuto:db.settings.portalAuto,portalPins:db.settings.portalPins,autoSync:db.settings.autoSync,extOn:db.settings.extOn,logo:db.settings.logo};
+  db=fixDb({...d,settings:{...d.settings,...keep},sync:{queue:[],last:new Date().toISOString(),error:"",serverStatus:"Data cloud dimuat otomatis"}});
+  _cloudSig=sig;save();renderAll();applyRole();syncStatus();return true}
+ catch(e){return false}finally{_pulling=false}}
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")pullFull(true);else flushQuiet()});
+window.addEventListener("online",()=>pullFull(true));
+setTimeout(()=>pullFull(true),1200);
+{const _lg=window.login;window.login=async function(...a){let r=await _lg.apply(this,a);if(loggedIn)pullFull(true);return r}}
 function setAutoSync(){db.settings.autoSync=autoSyncOn.checked;save();applyAutoSync()}
 function applyAutoSync(){clearInterval(pullT);autoSyncOn.checked=!!db.settings.autoSync;extOn.checked=db.settings.extOn!==false;
  if(!db.settings.autoSync){autoInfo.textContent="Nonaktif. Scan hanya tersimpan di perangkat ini.";return}
  if(!db.settings.gas){autoInfo.textContent="Isi URL Apps Script di Pengaturan & Sinkronisasi terlebih dahulu.";return}
- autoInfo.textContent="Aktif: scan dikirim otomatis, data dari HP lain dicek tiap 30 detik.";pullAttQuiet();pullT=setInterval(pullAttQuiet,30000)}
+ autoInfo.textContent="Aktif: scan dikirim otomatis, data dari HP lain dicek tiap 30 detik.";pullFull(true);pullT=setInterval(()=>pullFull(true),30000)}
 function fillAttStudents(){astudent.innerHTML=db.students.filter(s=>s.status==="Aktif"&&classOK(s.kelas)&&(!aclass.value||s.kelas===aclass.value)).map(s=>`<option value="${esc(s.nis)}">${esc(s.name)} · Kelas ${esc(s.kelas)}</option>`).join("")}
 function populate(){fillTeacherSelects();fillAttStudents();let opts=db.students.filter(s=>s.status==="Aktif"&&classOK(s.kelas)).map(s=>`<option value="${esc(s.nis)}">${esc(s.name)} · Kelas ${esc(s.kelas)}</option>`).join("");exStudent.innerHTML=opts;let pm=parentMap();parentSelect.innerHTML=Object.keys(pm).map(k=>`<option value="${esc(k)}">${esc(pm[k].name)} · ${pm[k].children.length} anak</option>`).join("");at.innerHTML=db.staff.filter(x=>x.role==="Guru Kelas").map(x=>`<option value="${esc(x.id)}">${esc(x.name)}</option>`).join("");renderAssignments()}
 function attFilter(a){return classOK(a.kelas)&&(!rd.value||a.date===rd.value)&&(!rm.value||a.date.startsWith(rm.value))&&(!rc.value||a.kelas===rc.value)}
